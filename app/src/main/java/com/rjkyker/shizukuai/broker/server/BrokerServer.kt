@@ -144,7 +144,7 @@ class BrokerServer(private val context: Context) {
                         JSONObject().put("op", "datawedge_query")
                             .put("query", queryParams["q"] ?: queryParams["query"] ?: "all")
                     )
-                    writeResponse(socket, 200, "application/json", r.toString())
+                    writeResponse(socket, 200, "application/json", r.toString(), origin)
                 }
                 method == "POST" && path == "/mcp" -> {
                     val request = try {
@@ -194,7 +194,7 @@ class BrokerServer(private val context: Context) {
             try {
                 writeResponse(
                     socket, 500, "application/json",
-                    JSONObject().put("ok", false).put("error", e.message ?: "error").toString(), origin
+                    JSONObject().put("ok", false).put("error", e.message ?: "error").toString()
                 )
             } catch (_: Exception) {
             }
