@@ -40,8 +40,10 @@ jobs:
           java-version: '17'
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-      - name: Accept SDK licenses
-        run: yes | sdkmanager --licenses >/dev/null
+        with:
+          packages: platform-tools
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: true
       - name: Install Android 34 build tools
         run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0'
       - name: Verify action contract
