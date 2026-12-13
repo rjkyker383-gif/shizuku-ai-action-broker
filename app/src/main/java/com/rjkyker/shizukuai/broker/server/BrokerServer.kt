@@ -227,7 +227,7 @@ class BrokerServer(private val context: Context) {
             append("Content-Length: ${bytes.size}\r\n")
             append("Connection: close\r\n")
             if (origin != null && origin in ALLOWED_ORIGINS) {
-                append("Access-Control-Allow-Origin: \$origin\r\n")
+                append("Access-Control-Allow-Origin: $origin\r\n")
                 append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
                 append("Access-Control-Allow-Headers: Content-Type, Accept, MCP-Protocol-Version\r\n")
                 append("Access-Control-Max-Age: 600\r\n")
