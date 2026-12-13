@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.rjkyker.shizukuai.broker.accessibility.AgentAccessibilityService
 import com.rjkyker.shizukuai.broker.datawedge.DataWedgeResultReceiver
+import com.rjkyker.shizukuai.broker.bridge.ShizukuGateway
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -83,6 +84,7 @@ class BrokerServer(private val context: Context) {
                 .associate { it.substringBefore('=') to java.net.URLDecoder.decode(it.substringAfter('='), "UTF-8") }
 
             var contentLength = 0
+            var origin: String? = null
             var line: String?
             while (true) {
                 line = input.readLine() ?: break
@@ -90,7 +92,18 @@ class BrokerServer(private val context: Context) {
                 val lower = line.lowercase()
                 if (lower.startsWith("content-length:")) {
                     contentLength = lower.substringAfter(":").trim().toIntOrNull() ?: 0
+                } else if (lower.startsWith("origin:")) {
+                    origin = line.substringAfter(":").trim()
                 }
+            }
+
+            val allowedOrigin = origin == null || origin in ALLOWED_ORIGINS
+            if (!allowedOrigin && path in BRIDGE_PATHS) {
+                return writeResponse(socket, 403, "application/json",
+                    JSONObject().put("ok", false).put("error", "origin not allowed").toString())
+            }
+            if (method == "OPTIONS" && path in BRIDGE_PATHS) {
+                return writeResponse(socket, 204, "application/json", "", origin)
             }
 
             val body = if (contentLength > 0) {
@@ -110,18 +123,21 @@ class BrokerServer(private val context: Context) {
                         .put("ok", true)
                         .put("port", PORT)
                         .put("accessibility", AgentAccessibilityService.isEnabled())
+                        .put("shizukuBinderAlive", ShizukuGateway.status().binderAlive)
+                        .put("shizukuPermissionGranted", ShizukuGateway.status().permissionGranted)
+                        .put("shizukuBackendUid", ShizukuGateway.status().backendUid ?: JSONObject.NULL)
                         .put("package", context.packageName)
                         .put("version", versionName())
-                    writeResponse(socket, 200, "application/json", json.toString())
+                    writeResponse(socket, 200, "application/json", json.toString(), origin)
                 }
                 method == "GET" && (path == "/ui" || path == "/uidump") -> {
                     val snap = router.route(JSONObject().put("op", "ui_dump"))
-                    writeResponse(socket, 200, "application/json", snap.toString())
+                    writeResponse(socket, 200, "application/json", snap.toString(), origin)
                 }
                 method == "GET" && path == "/datawedge" -> {
                     val r = router.route(JSONObject().put("op", "datawedge_results"))
                         .put("live", DataWedgeResultReceiver.snapshot())
-                    writeResponse(socket, 200, "application/json", r.toString())
+                    writeResponse(socket, 200, "application/json", r.toString(), origin)
                 }
                 method == "GET" && path == "/datawedge/query" -> {
                     val r = router.route(
@@ -130,22 +146,47 @@ class BrokerServer(private val context: Context) {
                     )
                     writeResponse(socket, 200, "application/json", r.toString())
                 }
+                method == "POST" && path == "/mcp" -> {
+                    val request = try {
+                        if (body.isBlank()) JSONObject() else JSONObject(body)
+                    } catch (_: Exception) {
+                        return writeResponse(socket, 400, "application/json",
+                            JSONObject().put("jsonrpc", "2.0").put("id", JSONObject.NULL)
+                                .put("error", JSONObject().put("code", -32700).put("message", "Parse error")).toString(), origin)
+                    }
+                    val shizuku = ShizukuGateway.status()
+                    val health = JSONObject()
+                        .put("ok", true)
+                        .put("package", context.packageName)
+                        .put("version", versionName())
+                        .put("brokerServer", running.get())
+                        .put("accessibilityEnabled", AgentAccessibilityService.isEnabled())
+                        .put("shizukuBinderAlive", shizuku.binderAlive)
+                        .put("shizukuPermissionGranted", shizuku.permissionGranted)
+                        .put("shizukuBackendUid", shizuku.backendUid ?: JSONObject.NULL)
+                    val response = McpProtocol.handle(request, router, health)
+                    if (response == null) {
+                        writeResponse(socket, 202, "application/json", "", origin)
+                    } else {
+                        writeResponse(socket, 200, "application/json", response.toString(), origin)
+                    }
+                }
                 method == "POST" && path == "/action" -> {
                     val jsonBody = try {
                         if (body.isBlank()) JSONObject() else JSONObject(body)
                     } catch (e: Exception) {
                         writeResponse(
                             socket, 400, "application/json",
-                            JSONObject().put("ok", false).put("error", "invalid JSON").toString()
+                            JSONObject().put("ok", false).put("error", "invalid JSON").toString(), origin
                         )
                         return
                     }
                     val result = router.route(jsonBody)
-                    writeResponse(socket, 200, "application/json", result.toString())
+                    writeResponse(socket, 200, "application/json", result.toString(), origin)
                 }
                 else -> writeResponse(
                     socket, 404, "application/json",
-                    JSONObject().put("ok", false).put("error", "not found").toString()
+                    JSONObject().put("ok", false).put("error", "not found").toString(), origin
                 )
             }
         } catch (e: Exception) {
@@ -153,7 +194,7 @@ class BrokerServer(private val context: Context) {
             try {
                 writeResponse(
                     socket, 500, "application/json",
-                    JSONObject().put("ok", false).put("error", e.message ?: "error").toString()
+                    JSONObject().put("ok", false).put("error", e.message ?: "error").toString(), origin
                 )
             } catch (_: Exception) {
             }
@@ -169,11 +210,14 @@ class BrokerServer(private val context: Context) {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
     } catch (_: Exception) { "?" }
 
-    private fun writeResponse(socket: Socket, code: Int, contentType: String, body: String) {
+    private fun writeResponse(socket: Socket, code: Int, contentType: String, body: String, origin: String? = null) {
         val bytes = body.toByteArray(StandardCharsets.UTF_8)
         val status = when (code) {
             200 -> "OK"
+            202 -> "Accepted"
+            204 -> "No Content"
             400 -> "Bad Request"
+            403 -> "Forbidden"
             404 -> "Not Found"
             else -> "Error"
         }
@@ -182,7 +226,13 @@ class BrokerServer(private val context: Context) {
             append("Content-Type: $contentType; charset=utf-8\r\n")
             append("Content-Length: ${bytes.size}\r\n")
             append("Connection: close\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
+            if (origin != null && origin in ALLOWED_ORIGINS) {
+                append("Access-Control-Allow-Origin: \$origin\r\n")
+                append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+                append("Access-Control-Allow-Headers: Content-Type, Accept, MCP-Protocol-Version\r\n")
+                append("Access-Control-Max-Age: 600\r\n")
+                append("Vary: Origin\r\n")
+            }
             append("\r\n")
         }
         val out = socket.getOutputStream()
@@ -198,6 +248,8 @@ class BrokerServer(private val context: Context) {
         private const val TAG = "BrokerServer"
         const val HOST = "127.0.0.1"
         const val PORT = 17999
+        private val ALLOWED_ORIGINS = setOf("http://127.0.0.1:8765", "http://localhost:8765")
+        private val BRIDGE_PATHS = setOf("/health", "/ui", "/uidump", "/action", "/mcp", "/datawedge", "/datawedge/query")
 
         @Volatile
         private var instance: BrokerServer? = null
